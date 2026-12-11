@@ -1,0 +1,106 @@
+name: build-arm64-r8188eu
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-arm64.yml'
+      - 'configs/**'
+      - 'scripts/**'
+
+permissions:
+  contents: write
+
+env:
+  ARCH: arm64
+  CROSS: aarch64-linux-gnu-
+  KBRANCH: linux-msft-wsl-6.6.y
+  DRV_REPO: https://github.com/aircrack-ng/rtl8188eus.git
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            git xz-utils zip kmod ca-certificates curl
+          ${CROSS}gcc --version | head -1
+
+      - name: Fetch WSL2 kernel source
+        run: |
+          git clone --depth 1 -b "${KBRANCH}" \
+            https://github.com/microsoft/WSL2-Linux-Kernel.git kernel
+          echo "KVER=$(make -s -C kernel kernelversion)" >> "$GITHUB_ENV"
+
+      - name: Configure (arm64 defconfig + WSL essentials + usbip)
+        run: |
+          cd kernel
+          make ARCH=${ARCH} CROSS_COMPILE=${CROSS} defconfig
+          ./scripts/kconfig/merge_config.sh -m -O . .config ../configs/wsl-arm64.fragment
+          make ARCH=${ARCH} CROSS_COMPILE=${CROSS} olddefconfig
+          grep -E '^CONFIG_(USBIP|CFG80211|MAC80211|HYPERV|VSOCKETS|9P_FS|MODULE_SIG)=' .config | head -30
+
+      - name: Build kernel Image + modules
+        run: |
+          make -C kernel -j"$(nproc)" \
+            ARCH=${ARCH} CROSS_COMPILE=${CROSS} \
+            Image modules
+          make -C kernel ARCH=${ARCH} CROSS_COMPILE=${CROSS} \
+            INSTALL_MOD_PATH="$PWD/modules" modules_install
+
+      - name: Build rtl8188eu out-of-tree module (monitor + injection)
+        run: |
+          git clone --depth 1 "${DRV_REPO}" drv
+          make -C drv -j"$(nproc)" \
+            ARCH=${ARCH} CROSS_COMPILE=${CROSS} \
+            KSRC="$PWD/kernel" \
+            CONFIG_PLATFORM_I386_PC=n \
+            CONFIG_PLATFORM_ARM64_RPI=y
+          file drv/8188eu.ko
+
+      - name: Fetch firmware rtl8188eufw.bin
+        run: |
+          mkdir -p fw
+          (curl -fsSL --retry 3 \
+            https://raw.githubusercontent.com/RPi-Distro/firmware-nonfree/master/rtlwifi/rtl8188eufw.bin \
+            -o fw/rtl8188eufw.bin && echo "firmware via RPi-Distro mirror") \
+          || (sudo apt-get install -y -qq linux-firmware && \
+              cp /lib/firmware/rtlwifi/rtl8188eufw.bin fw/ && echo "firmware via apt")
+          ls -l fw/
+
+      - name: Package artifacts
+        run: |
+          set -e
+          rm -rf dist && mkdir -p dist
+          cp kernel/arch/arm64/boot/Image dist/Image
+          cp kernel/vmlinux dist/vmlinux
+          cp drv/8188eu.ko dist/8188eu.ko
+          cp fw/rtl8188eufw.bin dist/
+          tar -C modules/lib/modules -czf dist/modules.tar.gz .
+          {
+            echo "kernel=${KVER}-wsl8188eu"
+            echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "kernel_branch=${KBRANCH}"
+            echo "driver=aircrack-ng/rtl8188eus $(git -C drv rev-parse --short HEAD)"
+          } > dist/BUILD-INFO.txt
+          ( cd dist && sha256sum * > SHA256SUMS.txt )
+          ls -l dist/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wsl2-arm64-r8188eu
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
